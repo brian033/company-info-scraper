@@ -8,6 +8,8 @@ import time
 import csv
 from urllib.parse import quote
 import random
+import glob
+import io
 
 
 DATA_DIR = os.path.join(os.path.dirname(__file__), "data")
@@ -143,14 +145,12 @@ def format_iso_to_local(iso_value: str) -> str:
     return local_dt.strftime("%Y-%m-%d %H:%M:%S")
 
 
-def get_data_counts() -> Tuple[int, int]:
-    listed_path = os.path.join(DATA_DIR, "listed.json")
-    public_path = os.path.join(DATA_DIR, "public.json")
-    listed_obj = read_json_file(listed_path)
-    public_obj = read_json_file(public_path)
-    listed_count = len(listed_obj) if isinstance(listed_obj, list) else 0
-    public_count = len(public_obj) if isinstance(public_obj, list) else 0
-    return listed_count, public_count
+def get_companies_count() -> int:
+    companies_path = os.path.join(DATA_DIR, "companies.json")
+    companies_obj = read_json_file(companies_path)
+    companies_count = len(companies_obj) if isinstance(
+        companies_obj, list) else 0
+    return companies_count
 
 
 def _read_execution_dict() -> dict:
@@ -286,15 +286,14 @@ def print_dashboard() -> None:
     now_local = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     last_iso = get_last_update_time_iso()
     last_update_local = format_iso_to_local(last_iso) if last_iso else "未下載"
-    listed_count, public_count = get_data_counts()
+    companies_count = get_companies_count()
     print(colorize("==============================================================", "sep"))
     print(colorize("[公司行號登記資訊查詢系統]", "title"))
     print(colorize("--------------------------------------------------------------", "sep"))
     print(f"現在時間\t\t: {now_local}")
     print(f"上次內建資料更新\t: {last_update_local}")
     print("目前內建資料\t:")
-    print(f"\t- 上市公司\t: {listed_count} 筆")
-    print(f"\t- 公開發行公司\t: {public_count} 筆")
+    print(f"\t- {companies_count} 家公司")
     print(colorize("==============================================================", "sep"))
 
 
@@ -332,86 +331,103 @@ def load_settings() -> None:
 
 def run_function_1() -> None:
     print("")
-    print(colorize("[功能1] 更新證交所上市/公開發行公司基本資料", "header"))
+    print(colorize("[功能1] 匯入上市公司資料（t51sb01*.csv）", "header"))
     ensure_data_dir_exists()
 
     public_data = None
     listed_data = None
     errors = []
 
-    try:
-        public_data = fetch_json(
-            "https://openapi.twse.com.tw/v1/opendata/t187ap03_P")
-    except Exception as e:
-        errors.append(f"public.json 下載失敗: {e}")
+    # 先嘗試從 t51sb01*.csv 匯入（中文編碼）
+    def find_t51_files() -> list[str]:
+        base_dir = os.path.dirname(__file__)
+        candidates = []
+        # 搜尋專案根目錄與 data/ 目錄的所有 csv
+        for pattern in [
+            os.path.join(base_dir, "*.csv"),
+            os.path.join(base_dir, "data", "*.csv"),
+        ]:
+            candidates.extend(glob.glob(pattern))
+        # 去重
+        seen = set()
+        result = []
+        for p in candidates:
+            if p not in seen:
+                result.append(p)
+                seen.add(p)
+        return result
 
-    try:
-        listed_data = fetch_json(
-            "https://openapi.twse.com.tw/v1/opendata/t187ap03_L")
-    except Exception as e:
-        errors.append(f"listed.json 下載失敗: {e}")
+    def decode_text_auto(data_bytes: bytes) -> str:
+        # 嘗試常見中文與 UTF 編碼
+        for enc in ["utf-8-sig", "utf-8", "cp950", "big5", "big5hkscs"]:
+            try:
+                return data_bytes.decode(enc)
+            except Exception:
+                continue
+        # 退而求其次允許破字
+        return data_bytes.decode("utf-8", errors="replace")
 
-    if errors:
-        print(colorize("\t! 更新失敗，沿用舊版資料。請檢查網路連線或稍後再試。", "error"))
-        for msg in errors:
-            print(colorize(f"\t  - {msg}", "error"))
-        existing_public = os.path.isfile(os.path.join(DATA_DIR, "public.json"))
-        existing_listed = os.path.isfile(os.path.join(DATA_DIR, "listed.json"))
-        if not (existing_public or existing_listed):
-            print(colorize("\t  - 目前沒有舊資料可沿用（缺少: public.json, listed.json）", "warn"))
-        else:
-            missing = []
-            if not existing_public:
-                missing.append("public.json")
-            if not existing_listed:
-                missing.append("listed.json")
-            if missing:
+    def import_t51_to_listed(files: list[str]) -> Tuple[int, Optional[str]]:
+        rows: list[dict] = []
+        for path in files:
+            try:
+                with open(path, "rb") as bf:
+                    text = decode_text_auto(bf.read())
+                sio = io.StringIO(text)
+                reader = csv.DictReader(sio)
+                for r in reader:
+                    if not isinstance(r, dict):
+                        continue
+                    # 去除空白鍵名與值
+                    clean = {}
+                    for k, v in r.items():
+                        if k is None:
+                            continue
+                        key = str(k).strip()
+                        val = v.strip() if isinstance(v, str) else v
+                        clean[key] = val
+                    rows.append(clean)
                 print(
-                    colorize(f"\t  - 部分舊資料缺失（缺少: {', '.join(missing)}）", "warn"))
-            else:
-                print(colorize("\t  - 已保留現有舊資料", "warn"))
-        return
-
-    try:
-        atomic_write_json(os.path.join(DATA_DIR, "public.json"), public_data)
-        print(colorize("\t- 已寫入 ./data/public.json", "success"))
-        atomic_write_json(os.path.join(DATA_DIR, "listed.json"), listed_data)
-        print(colorize("\t- 已寫入 ./data/listed.json", "success"))
-    except Exception as e:
-        print(colorize("\t! 寫入檔案失敗，沿用舊版資料。請確認磁碟權限/空間。", "error"))
-        print(colorize(f"\t  - {e}", "error"))
-        existing_public = os.path.isfile(os.path.join(DATA_DIR, "public.json"))
-        existing_listed = os.path.isfile(os.path.join(DATA_DIR, "listed.json"))
-        if not (existing_public or existing_listed):
-            print(colorize("\t  - 目前沒有舊資料可沿用（缺少: public.json, listed.json）", "warn"))
-        else:
-            missing = []
-            if not existing_public:
-                missing.append("public.json")
-            if not existing_listed:
-                missing.append("listed.json")
-            if missing:
+                    colorize(f"\t- 已載入 {os.path.basename(path)}（{len(rows)} 累計筆）", "success"))
+            except Exception as e:
                 print(
-                    colorize(f"\t  - 部分舊資料缺失（缺少: {', '.join(missing)}）", "warn"))
-            else:
-                print(colorize("\t  - 已保留現有舊資料", "warn"))
-        return
+                    colorize(f"\t! 讀取 {os.path.basename(path)} 失敗: {e}", "error"))
+        if rows:
+            try:
+                atomic_write_json(os.path.join(
+                    DATA_DIR, "companies.json"), rows)
+                return len(rows), os.path.basename(files[0])
+            except Exception as e:
+                print(colorize(f"\t! 寫入 companies.json 失敗: {e}", "error"))
+        return 0, None
 
-    update_execution_time()
-    print(colorize("\t- 已更新 execution.json 的 lastTWSEdataUpdateTime", "success"))
+    t51_files = find_t51_files()
+    if t51_files:
+        print(colorize("\t- 偵測到 t51sb01*.csv，開始匯入上市公司資料", "menu"))
+        count, sample_name = import_t51_to_listed(t51_files)
+        if count > 0:
+            update_execution_time()
+            print(
+                colorize(f"\t- 匯入完成（{count} 筆），來源示例: {sample_name}", "success"))
+            print("")
+            return
+        else:
+            print(colorize("\t! CSV 匯入未成功，請檢查檔案內容與編碼", "warn"))
+            print("")
+            return
+    # 未偵測到 CSV 檔案
+    print(colorize("\t! 未偵測到 t51sb01*.csv，未進行更新", "warn"))
     print("")
 
 
 def run_function_2() -> None:
     print("")
     print(colorize("[功能2] 輸出公司資料表", "header"))
-    listed_path = os.path.join(DATA_DIR, "listed.json")
-    public_path = os.path.join(DATA_DIR, "public.json")
-    listed = read_json_file(listed_path)
-    public = read_json_file(public_path)
+    companies_path = os.path.join(DATA_DIR, "companies.json")
+    companies = read_json_file(companies_path)
 
-    if not isinstance(listed, list) and not isinstance(public, list):
-        print(colorize("\t! 尚未下載或無法讀取資料。請先執行功能 1。", "warn"))
+    if not isinstance(companies, list):
+        print(colorize("\t! 尚未匯入或無法讀取公司資料。請先執行功能 1。", "warn"))
         print("")
         return
 
@@ -462,50 +478,40 @@ def run_function_2() -> None:
                 pass
         return out
 
-    listed_index_name = {}
-    listed_index_short = {}
-    if isinstance(listed, list):
-        for row in listed:
-            if isinstance(row, dict):
-                name = str(row.get("公司名稱", ""))
-                short = str(row.get("公司簡稱", ""))
-                if name:
-                    listed_index_name.setdefault(normalize(name), row)
-                if short:
-                    listed_index_short.setdefault(normalize(short), row)
-
-    public_index_name = {}
-    public_index_short = {}
-    if isinstance(public, list):
-        for row in public:
-            if isinstance(row, dict):
-                name = str(row.get("公司名稱", ""))
-                short = str(row.get("公司簡稱", ""))
-                if name:
-                    public_index_name.setdefault(normalize(name), row)
-                if short:
-                    public_index_short.setdefault(normalize(short), row)
+    index_name = {}
+    index_short = {}
+    for row in companies:
+        if isinstance(row, dict):
+            name = str(row.get("公司名稱", ""))
+            short = str(row.get("公司簡稱", ""))
+            if name:
+                index_name.setdefault(normalize(name), row)
+            if short:
+                index_short.setdefault(normalize(short), row)
 
     found_rows: list[dict] = []
     not_found_queries: list[str] = []
     for query in inputs:
         key = normalize(query)
         local_hits: list[Tuple[str, dict]] = []
-        row = listed_index_name.get(key) or listed_index_short.get(key)
+        row = index_name.get(key) or index_short.get(key)
         if row is not None:
-            print(colorize(f"\t[ {query} ] 於證交所[上市]發現此公司", "success"))
-            local_hits.append(("上市", row))
-        row2 = public_index_name.get(key) or public_index_short.get(key)
-        if row2 is not None:
-            print(colorize(f"\t[ {query} ] 於證交所[公開發行]發現此公司", "success"))
-            local_hits.append(("公開發行", row2))
+            print(colorize(f"\t[ {query} ] 於內建資料發現此公司", "success"))
+            local_hits.append(("內建", row))
 
         # 延後合併，與 GCIS 結果一起輸出成同一行
         pass
 
         # GCIS API union logic
+        # 若本地命中簡稱，對 GCIS 以公司的正式名稱查詢
+        gcis_query = query
+        if local_hits:
+            try:
+                gcis_query = str(local_hits[0][1].get("公司名稱", query)) or query
+            except Exception:
+                gcis_query = query
         gcis_list, used_cache, fetched_iso = fetch_gcis_by_name_with_meta(
-            query)
+            gcis_query)
 
         filtered_gcis: list[dict] = []
         if local_hits:
